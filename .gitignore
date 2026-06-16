@@ -1,0 +1,30 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Python build/cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Benchmark output (run-specific, regenerable)
+results/
+
+# Generated key lists (regenerate per cluster via `discover`)
+keys/online_keys.txt
+keys/offline_only_keys.txt
+
+# IDE / OS noise
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# Local secrets (just in case)
+.env
+*.pem

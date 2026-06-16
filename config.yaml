@@ -1,0 +1,34 @@
+# RBAC × Feature-Store latency benchmark — config.
+
+# Global defaults; overridable via CLI flags.
+defaults:
+  num_requests: 100
+  warmup_requests: 10
+  concurrency: 10
+  request_timeout_s: 5.0
+
+# Tenant / endpoint info. token_env names the env var holding the bearer token.
+tenant:
+  id: a0acj5vwgk9iu
+  base_url: https://a0acj5vwgk9iu.ml.jfrog.io
+  token_env: JFROG_TOKEN
+
+# Models under test. role is "simple" (no FS) or "feature_store".
+models:
+  echo_model:
+    role: simple
+    model_id: echo_model
+    payload:
+      columns: [testName]
+      index: [0]
+      data: [["testValue"]]
+
+  fs_probe:
+    role: feature_store
+    model_id: credit_risk_test_feature_store
+    keys_file: keys/online_keys.txt   # produced by `discover`
+    keys_strategy: round_robin        # round_robin | random
+    payload_template:
+      columns: [user_id]
+      index: [0]
+      data: [["{key}"]]
