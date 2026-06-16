@@ -1,18 +1,18 @@
 # rbac_latency_probe
 
-Measures how much latency RBAC adds to model inference, with a focus on the
-feature-store path. Built to investigate the Nuvei `fraud_model` 11%
-failure-rate incident (MLR-1711).
+Measures how much latency RBAC adds to model inference on JFrog ML, with a
+focus on the feature-store path. Built to investigate a customer fraud-model
+incident where ~11% of inferences timed out client-side (300 ms client
+budget vs P95 ≈ 334 ms model latency).
 
 Compares two deployed test models on the same cluster:
 
 - `echo_model` — does no FS work; baseline for "platform overhead, no FS".
-- `test_feature_store` — does an FS lookup via `@frogml.api(feature_extraction=True)`.
+- `fs_probe` — does an FS lookup via `@frogml.api(feature_extraction=True)`.
 
 Each model is exercised over **REST** under **two load profiles**
-(sequential + concurrent). RBAC is toggled manually via the
-`RBAC - Enable by tenant id (AuthGo)` LD flag between runs, and each run is
-tagged so `compare` can diff them.
+(sequential + concurrent). RBAC is toggled manually via your tenant's RBAC
+feature flag between runs, and each run is tagged so `compare` can diff them.
 
 The interesting deltas after a four-cell sweep:
 
@@ -83,22 +83,22 @@ Run once per cluster/featureset.
 
 ### 2. Run the four cells of the matrix
 
-Toggle the `RBAC - Enable by tenant id (AuthGo)` LD flag manually between
-runs. Tag each run so we can diff them.
+Toggle your tenant's RBAC feature flag manually between runs. Tag each run
+so we can diff them.
 
 ```bash
 # Cell 1: RBAC off
 python -m rbac_latency_probe run \
   --models echo_model,fs_probe \
-  --rbac off --cloud azure --cluster jml-saas-aks-westeurope \
+  --rbac off --cloud azure --cluster <your-cluster-name> \
   --tag rbac-off-azure
 
-# (toggle the LD flag ON in the UI)
+# (toggle the RBAC flag ON in the UI)
 
 # Cell 2: RBAC on
 python -m rbac_latency_probe run \
   --models echo_model,fs_probe \
-  --rbac on --cloud azure --cluster jml-saas-aks-westeurope \
+  --rbac on --cloud azure --cluster <your-cluster-name> \
   --tag rbac-on-azure \
   --compare-to rbac-off-azure
 ```
