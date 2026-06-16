@@ -2,7 +2,7 @@
 
 # Global defaults; overridable via CLI flags.
 defaults:
-  num_requests: 100
+  num_requests: 1000
   warmup_requests: 10
   concurrency: 10
   request_timeout_s: 5.0

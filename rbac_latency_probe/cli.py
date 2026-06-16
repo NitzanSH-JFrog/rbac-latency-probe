@@ -1,10 +1,11 @@
 """RBAC × Feature-Store latency probe — CLI entry point.
 
 Three subcommands:
-  - discover : probe a candidate key list (CSV) against an FS-extracting model
-               and split it into online_keys.txt vs offline_only_keys.txt.
-  - run      : run the timing matrix (sequential + concurrent load profiles)
-               for the selected models and persist results under results/<tag>/.
+  - discover : validate that a single user_id is online in the feature store
+               and write it to keys/online_keys.txt for later runs to pick up.
+  - run      : run the timing benchmark (concurrent by default, sequential
+               opt-in) for the selected models and persist results under
+               results/<tag>/.
   - compare  : print a delta table between two prior runs by tag.
 
 The script never toggles RBAC; the user does that manually and tags the run
@@ -18,18 +19,110 @@ import logging
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .config import Config, Defaults, load_config
-from .keys import read_user_ids_from_csv, write_lines
+from .config import Config, Defaults, ModelCfg, load_config
+from .keys import write_lines
 from .metrics import summarize
 from .output import render_comparison, render_run_table
 from .paths import KEYS_DIR, PROBE_DIR, console
 from .payloads import make_payload_factory, render_payload
 from .persistence import RunMeta, result_to_record, write_run
+from .plotting import render_comparison_lines_plot, render_comparison_plot, render_run_plots
 from .runner import run_concurrent, run_sequential
 from .transports import CallResult, RestTransport
+
+
+_ONLINE_KEYS_PATH = KEYS_DIR / "online_keys.txt"
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers: validation + key resolution
+# ---------------------------------------------------------------------------
+
+
+def validate_online_key(
+    transport: RestTransport, model: ModelCfg, user_id: str, threshold: int = 2
+) -> tuple[bool, CallResult]:
+    """Send one probe and decide whether the user_id is online.
+
+    A user_id is "online" iff the model returns a successful response with
+    non_null_values >= threshold (default 2: the entity itself + at least one
+    real feature, so non_null=1 means "no features were found in the online
+    store" — a fast-path miss).
+
+    Returns (ok, result). When ok=False, the caller should surface the result
+    fields (error / non_null_values) to the user.
+    """
+    payload = render_payload(model.payload_template, user_id)
+    result = transport.predict(model.model_id, payload, parse_fs=True)
+    ok = (
+        result.error is None
+        and result.non_null_values is not None
+        and result.non_null_values >= threshold
+    )
+    return ok, result
+
+
+def _read_online_keys_first_line() -> str | None:
+    if not _ONLINE_KEYS_PATH.exists():
+        return None
+    for line in _ONLINE_KEYS_PATH.read_text().splitlines():
+        line = line.strip()
+        if line:
+            return line
+    return None
+
+
+def _resolve_fs_user_id(
+    args: argparse.Namespace, transport: RestTransport, fs_models: list[ModelCfg]
+) -> str | None:
+    """Resolve and (when user-supplied) validate the user_id used for FS calls.
+
+    Source precedence:
+      1. --user-id on the CLI  -> validate via validate_online_key
+      2. first non-empty line of keys/online_keys.txt  -> trust (already
+         validated when discover wrote it)
+      3. abort with a clear error
+    """
+    if not fs_models:
+        return None  # no FS model in this run; nothing to resolve
+
+    fs_model = fs_models[0]  # one user_id is shared across all FS models in a run
+
+    if args.user_id:
+        user_id = args.user_id
+        ok, res = validate_online_key(transport, fs_model, user_id)
+        if not ok:
+            if res.error:
+                msg = f"--user-id {user_id!r} probe errored: {res.error}"
+            else:
+                msg = (
+                    f"--user-id {user_id!r} is NOT online "
+                    f"(non_null_values={res.non_null_values}, threshold=2). "
+                    f"Pick a different user_id, or run "
+                    f"`python -m rbac_latency_probe discover --user-id <uuid>` "
+                    f"to validate one."
+                )
+            raise SystemExit(msg)
+        console.print(
+            f"[green]Validated[/green] --user-id {user_id} "
+            f"(non_null={res.non_null_values}, rtt={res.rtt_ms:.0f}ms)"
+        )
+        return user_id
+
+    user_id = _read_online_keys_first_line()
+    if not user_id:
+        raise SystemExit(
+            "No --user-id given and keys/online_keys.txt is missing or empty.\n"
+            "Either pass --user-id <uuid> directly, or run "
+            "`python -m rbac_latency_probe discover --user-id <uuid>` first."
+        )
+    console.print(
+        f"[dim]Using user_id [bold]{user_id}[/bold] "
+        f"(source: keys/online_keys.txt, first line)[/dim]"
+    )
+    return user_id
 
 
 # ---------------------------------------------------------------------------
@@ -47,67 +140,36 @@ def cmd_discover(args: argparse.Namespace) -> int:
     if not token:
         raise SystemExit(f"{cfg.tenant.token_env} env var is required")
 
-    csv_path = Path(args.keys_csv)
-    candidates = read_user_ids_from_csv(csv_path)
-    console.print(f"Loaded [bold]{len(candidates)}[/bold] candidate user_ids from {csv_path}")
-
     transport = RestTransport(cfg.tenant, token, cfg.defaults.request_timeout_s)
-    online: list[str] = []
-    offline: list[str] = []
-    errors: list[tuple[str, str]] = []
-
-    threshold = args.threshold
-    template = model.payload_template
-
-    def _probe_one(uid: str) -> tuple[str, CallResult]:
-        return uid, transport.predict(model.model_id, render_payload(template, uid), parse_fs=True)
-
-    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        for uid, res in pool.map(_probe_one, candidates):
-            if res.error is not None:
-                errors.append((uid, res.error))
-                continue
-            if res.non_null_values is not None and res.non_null_values >= threshold:
-                online.append(uid)
-            else:
-                offline.append(uid)
-
-    transport.close()
-
-    total = len(candidates)
-    if errors and len(errors) == total:
-        console.print(
-            f"\n[bold red]All {total} probe calls errored — refusing to overwrite key files.[/bold red]"
-        )
-        console.print("First 3 errors:")
-        for uid, err in errors[:3]:
-            console.print(f"  - {uid}: {err}")
-        console.print(
-            "\n[yellow]Common causes:[/yellow]\n"
-            "  - wrong model_id in config.yaml (check the curl URL in JFrog 'Test model')\n"
-            "  - expired or wrong-tenant JFROG_TOKEN\n"
-            "  - tenant.base_url points at the wrong region"
-        )
-        return 2
-
-    online_path = Path(args.out)
-    offline_path = online_path.parent / "offline_only_keys.txt"
-    write_lines(online_path, online)
-    write_lines(offline_path, offline)
+    try:
+        ok, res = validate_online_key(transport, model, args.user_id, args.threshold)
+    finally:
+        transport.close()
 
     console.print()
     console.print(
-        f"[bold green]Online[/bold green]: {len(online)} / {total}"
-        f" ({100.0 * len(online) / total:.1f}%) -> {online_path}"
+        f"user_id   : [bold]{args.user_id}[/bold]\n"
+        f"model     : {model.name} ({model.model_id})\n"
+        f"http      : {res.http_status}\n"
+        f"feature_count   : {res.feature_count}\n"
+        f"non_null_values : {res.non_null_values}\n"
+        f"rtt_ms    : {res.rtt_ms:.1f}\n"
+        f"error     : {res.error or '—'}"
     )
+
+    if not ok:
+        console.print(
+            f"\n[bold red]NOT online[/bold red] "
+            f"(threshold = non_null_values >= {args.threshold}).\n"
+            f"keys/online_keys.txt was NOT modified."
+        )
+        return 1
+
+    write_lines(_ONLINE_KEYS_PATH, [args.user_id])
     console.print(
-        f"[bold yellow]Offline-only[/bold yellow]: {len(offline)} / {total}"
-        f" ({100.0 * len(offline) / total:.1f}%) -> {offline_path}"
+        f"\n[bold green]Online[/bold green]. Wrote {_ONLINE_KEYS_PATH} "
+        f"(this is the user_id `run` will pick up by default)."
     )
-    if errors:
-        console.print(f"[bold red]Errors[/bold red]: {len(errors)} (first 3 shown)")
-        for uid, err in errors[:3]:
-            console.print(f"  - {uid}: {err}")
     return 0
 
 
@@ -143,6 +205,15 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     loads = _expand(args.load, ["sequential", "concurrent"])
 
+    fs_models = [m for m in selected_models if m.role == "feature_store"]
+    fs_user_id: str | None = None
+    if fs_models:
+        validation_transport = RestTransport(cfg.tenant, token, params.request_timeout_s)
+        try:
+            fs_user_id = _resolve_fs_user_id(args, validation_transport, fs_models)
+        finally:
+            validation_transport.close()
+
     meta = RunMeta(
         tag=args.tag,
         rbac=args.rbac,
@@ -155,12 +226,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     summaries = []
 
     for model in selected_models:
-        payload_fn = make_payload_factory(model)
+        payload_fn = make_payload_factory(model, fs_user_id=fs_user_id)
         transport = RestTransport(cfg.tenant, token, params.request_timeout_s)
 
         console.print(
             f"[dim]>>> {model.name}: warmup={params.warmup_requests}, "
-            f"n={params.num_requests}, concurrency={params.concurrency}[/dim]"
+            f"n={params.num_requests}, concurrency={params.concurrency}, "
+            f"loads={','.join(loads)}[/dim]"
         )
 
         if params.warmup_requests > 0:
@@ -184,8 +256,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     render_run_table(meta, summaries)
     console.print(f"\n[dim]Wrote {out_dir}/raw.jsonl and {out_dir}/summary.json[/dim]")
 
+    plots_dir = out_dir / "plots"
+    plot_paths = render_run_plots(meta, summaries, all_records, plots_dir)
+    console.print(f"[dim]Wrote {len(plot_paths)} plots to {plots_dir}/[/dim]")
+
     if args.compare_to:
         render_comparison(args.compare_to, args.tag)
+        cmp_path = render_comparison_plot(args.compare_to, args.tag, plots_dir)
+        if cmp_path is not None:
+            console.print(f"[dim]Wrote comparison plot to {cmp_path}[/dim]")
+        cmp_lines_paths = render_comparison_lines_plot(args.compare_to, args.tag, plots_dir)
+        for p in cmp_lines_paths:
+            console.print(f"[dim]Wrote comparison lines plot to {p}[/dim]")
 
     return 0
 
@@ -210,13 +292,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", default=str(PROBE_DIR / "config.yaml"))
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    d = sub.add_parser("discover", help="Probe candidate keys against an FS model.")
+    d = sub.add_parser(
+        "discover",
+        help="Validate a single user_id is online and persist it to keys/online_keys.txt.",
+    )
     d.add_argument("--model", required=True, help="Name of an FS-extracting model from config.")
-    d.add_argument("--keys-csv", required=True, help="Path to CSV with a user_id column.")
-    d.add_argument("--out", default=str(KEYS_DIR / "online_keys.txt"))
-    d.add_argument("--threshold", type=int, default=2,
-                   help="Minimum non_null_values to count as 'online' (default: 2).")
-    d.add_argument("--concurrency", type=int, default=10)
+    d.add_argument("--user-id", required=True, help="The user_id to validate.")
+    d.add_argument(
+        "--threshold",
+        type=int,
+        default=2,
+        help="Minimum non_null_values to count as 'online' (default: 2).",
+    )
     d.set_defaults(func=cmd_discover)
 
     r = sub.add_parser("run", help="Run the timing benchmark.")
@@ -225,12 +312,30 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--cloud", required=True, choices=["azure", "aws", "gcp"])
     r.add_argument("--cluster", required=True)
     r.add_argument("--tag", required=True)
+    r.add_argument(
+        "--user-id",
+        default=None,
+        help=(
+            "user_id to send to feature_store models. If omitted, falls back to "
+            "the first line of keys/online_keys.txt. When provided, it is "
+            "validated against the model (same logic as `discover`) before the "
+            "benchmark starts."
+        ),
+    )
     r.add_argument("--num-requests", type=int, default=None)
     r.add_argument("--warmup", type=int, default=None)
     r.add_argument("--concurrency", type=int, default=None)
-    r.add_argument("--load", choices=["sequential", "concurrent", "both"], default="both")
-    r.add_argument("--compare-to", default=None,
-                   help="If set, print a delta vs this prior tag at the end.")
+    r.add_argument(
+        "--load",
+        choices=["sequential", "concurrent", "both"],
+        default="concurrent",
+        help="Load profile (default: concurrent).",
+    )
+    r.add_argument(
+        "--compare-to",
+        default=None,
+        help="If set, print a delta vs this prior tag at the end.",
+    )
     r.set_defaults(func=cmd_run)
 
     c = sub.add_parser("compare", help="Print a delta table between two prior runs.")

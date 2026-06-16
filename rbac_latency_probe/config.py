@@ -17,7 +17,7 @@ class TenantCfg:
 
 @dataclass
 class Defaults:
-    num_requests: int = 100
+    num_requests: int = 1000
     warmup_requests: int = 10
     concurrency: int = 10
     request_timeout_s: float = 5.0

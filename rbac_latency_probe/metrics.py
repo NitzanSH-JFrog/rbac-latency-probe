@@ -17,8 +17,10 @@ class GroupSummary:
     role: str
     transport: str
     load_profile: str
-    count: int
+    count: int  # attempted requests (= success + errors); kept for backward compat
+    success: int  # error-free requests; latency stats below are computed only over these
     errors: int
+    success_pct: float
     p50: float
     p90: float
     p95: float
@@ -39,8 +41,13 @@ def _percentile(values: list[float], p: float) -> float:
 def summarize(
     model: ModelCfg, transport_name: str, load_profile: str, results: list[CallResult]
 ) -> GroupSummary:
+    # Failed requests are excluded from latency stats: their rtt_ms is NaN by
+    # construction (see transports.py) and they aren't real service latency anyway.
     rtts = [r.rtt_ms for r in results if r.error is None]
     errors = sum(1 for r in results if r.error is not None)
+    attempted = len(results)
+    success = attempted - errors
+    success_pct = (100.0 * success / attempted) if attempted else 0.0
 
     median_compute = None
     miss_pct = None
@@ -57,8 +64,10 @@ def summarize(
         role=model.role,
         transport=transport_name,
         load_profile=load_profile,
-        count=len(results),
+        count=attempted,
+        success=success,
         errors=errors,
+        success_pct=success_pct,
         p50=_percentile(rtts, 50),
         p90=_percentile(rtts, 90),
         p95=_percentile(rtts, 95),

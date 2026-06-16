@@ -1,18 +1,18 @@
 """Payload templating + per-model payload factory.
 
 For "simple" models, we send the constant `payload` from config every time.
-For "feature_store" models, we substitute `{key}` in `payload_template['data']`
-with the next user_id from `keys_file` according to `keys_strategy`.
+For "feature_store" models, we substitute a single pre-resolved user_id into
+`payload_template['data']` and reuse the rendered dict for every request.
+
+Resolving and validating the user_id is the caller's job (see cmd_run in cli.py
+and `validate_online_key`). This module never touches the filesystem.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Callable
 
 from .config import ModelCfg
-from .keys import key_iterator, read_lines
-from .paths import KEYS_DIR
 
 
 def render_payload(template: dict, key: str) -> dict:
@@ -29,23 +29,21 @@ def render_payload(template: dict, key: str) -> dict:
     return rendered
 
 
-def make_payload_factory(model: ModelCfg) -> Callable[[], dict]:
-    """Return a zero-arg callable yielding the next payload dict."""
+def make_payload_factory(model: ModelCfg, fs_user_id: str | None = None) -> Callable[[], dict]:
+    """Return a zero-arg callable yielding the next payload dict.
+
+    For feature_store models, `fs_user_id` MUST be a pre-validated online user_id;
+    every request uses that exact id (we want to measure platform latency, not
+    feature-cache variance across keys).
+    """
     if model.role == "simple":
         payload = model.payload
-        return lambda: payload  # constant
+        return lambda: payload
 
-    keys_path = KEYS_DIR / Path(model.keys_file).name
-    keys = read_lines(keys_path) if keys_path.exists() else []
-    if not keys:
+    if not fs_user_id:
         raise RuntimeError(
-            f"model {model.name}: no keys loaded from {model.keys_file!r}. "
-            f"Run `rbac_latency_probe.py discover` first."
+            f"model {model.name}: fs_user_id is required for feature_store role "
+            f"(should be resolved + validated before calling make_payload_factory)"
         )
-    it = key_iterator(keys, model.keys_strategy)
-    template = model.payload_template
-
-    def _next() -> dict:
-        return render_payload(template, next(it))
-
-    return _next
+    rendered = render_payload(model.payload_template, fs_user_id)
+    return lambda: rendered

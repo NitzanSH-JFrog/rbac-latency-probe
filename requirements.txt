@@ -2,3 +2,4 @@ requests
 pyyaml
 numpy
 rich
+matplotlib
