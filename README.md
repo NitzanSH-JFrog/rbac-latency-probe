@@ -77,13 +77,13 @@ attached.
 ```bash
 python -m rbac_latency_probe discover \
   --model fs_probe \
-  --user-id 0034912c-5491-4f9a-922b-fb71d3ad5de3
+  --user-id 05d6d696-5a75-47fc-9436-db988384249d
 ```
 
 Output (success case):
 
 ```
-user_id   : 0034912c-5491-4f9a-922b-fb71d3ad5de3
+user_id   : 05d6d696-5a75-47fc-9436-db988384249d
 model     : fs_probe (credit_risk_test_feature_store)
 http      : 200
 feature_count   : 10
