@@ -12,9 +12,6 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Benchmark output (run-specific, regenerable)
-results/
-
 # Generated key lists (regenerate per cluster via `discover`)
 keys/online_keys.txt
 keys/offline_only_keys.txt

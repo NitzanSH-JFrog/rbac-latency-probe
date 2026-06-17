@@ -1,0 +1,49 @@
+{
+  "meta": {
+    "tag": "rbac-on-azure-v3-june-17-morning",
+    "rbac": "on",
+    "cloud": "azure",
+    "cluster": "jml-saas-aks-westeurope",
+    "started_at": "2026-06-17T11:22:56+0300"
+  },
+  "groups": [
+    {
+      "model": "echo_model",
+      "role": "simple",
+      "transport": "rest",
+      "load_profile": "concurrent",
+      "count": 1000,
+      "success": 1000,
+      "errors": 0,
+      "success_pct": 100.0,
+      "p50": 123.50727050215937,
+      "p90": 138.68968750393833,
+      "p95": 145.97681909363018,
+      "p99": 168.62299699845607,
+      "max": 411.2601250017178,
+      "mean": 127.87627711090317,
+      "stdev": 27.753191977530275,
+      "median_compute_ms": null,
+      "fs_miss_pct": null
+    },
+    {
+      "model": "fs_probe",
+      "role": "feature_store",
+      "transport": "rest",
+      "load_profile": "concurrent",
+      "count": 1000,
+      "success": 1000,
+      "errors": 0,
+      "success_pct": 100.0,
+      "p50": 126.53060349839507,
+      "p90": 145.3904334040999,
+      "p95": 153.83869825091094,
+      "p99": 240.7774939898809,
+      "max": 406.6006670036586,
+      "mean": 132.14140008500544,
+      "stdev": 26.670386323313455,
+      "median_compute_ms": 0.15,
+      "fs_miss_pct": 0.0
+    }
+  ]
+}

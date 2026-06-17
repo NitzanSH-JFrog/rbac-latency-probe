@@ -1,0 +1,49 @@
+{
+  "meta": {
+    "tag": "rbac-off-noise-test-b",
+    "rbac": "off",
+    "cloud": "azure",
+    "cluster": "jml-saas-aks-westeurope",
+    "started_at": "2026-06-16T15:43:50+0300"
+  },
+  "groups": [
+    {
+      "model": "echo_model",
+      "role": "simple",
+      "transport": "rest",
+      "load_profile": "concurrent",
+      "count": 1000,
+      "success": 1000,
+      "errors": 0,
+      "success_pct": 100.0,
+      "p50": 354.01187449861027,
+      "p90": 381.08048750036687,
+      "p95": 397.92024760081404,
+      "p99": 462.6548474113587,
+      "max": 1091.4004580008623,
+      "mean": 365.6596157660533,
+      "stdev": 69.83493524021856,
+      "median_compute_ms": null,
+      "fs_miss_pct": null
+    },
+    {
+      "model": "fs_probe",
+      "role": "feature_store",
+      "transport": "rest",
+      "load_profile": "concurrent",
+      "count": 1000,
+      "success": 1000,
+      "errors": 0,
+      "success_pct": 100.0,
+      "p50": 364.10443800014036,
+      "p90": 390.08689610054716,
+      "p95": 398.62592080062313,
+      "p99": 436.3976611632461,
+      "max": 1189.3069170000672,
+      "mean": 375.39135856498615,
+      "stdev": 77.13868157755913,
+      "median_compute_ms": 0.15,
+      "fs_miss_pct": 0.0
+    }
+  ]
+}
