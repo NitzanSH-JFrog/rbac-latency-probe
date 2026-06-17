@@ -106,6 +106,25 @@ so we can diff them.
 ```bash
 # Cell 1: RBAC off
 python -m rbac_latency_probe run \
+  --models <SIMPLE_MODEL_NAME>,<FEATURE_STORE_MODEL_NAME> \
+  --rbac off --cloud <CLOUD_PROVIDER> --cluster <CLUSTER_NAME> \
+  --tag <RBAC-OFF-RUN-TAG>
+
+# (toggle the RBAC flag ON in the UI)
+
+# Cell 2: RBAC on
+python -m rbac_latency_probe run \
+  --models <SIMPLE_MODEL_NAME>,<FEATURE_STORE_MODEL_NAME> \
+  --rbac on --cloud <CLOUD_PROVIDER> --cluster <CLUSTER_NAME> \
+  --tag <RBAC-ON-RUN-TAG> \
+  --compare-to <RBAC-OFF-RUN-TAG>
+```
+
+For example:
+
+```bash
+# Cell 1: RBAC off
+python -m rbac_latency_probe run \
   --models echo_model,fs_probe \
   --rbac off --cloud azure --cluster jml-saas-aks-westeurope \
   --tag rbac-off-azure
