@@ -13,6 +13,24 @@ tenant:
   base_url: https://a0acj5vwgk9iu.ml.jfrog.io
   token_env: JFROG_TOKEN
 
+# JFrog Access config for minting scoped-down tokens (used by `run --tokens`).
+# admin_token_env holds an admin token; the code exchanges it for a token scoped
+# to applied-permissions/roles:<project_id>:"<scoped_role>". Optional — only
+# needed when a scoped token variant is selected.
+access:
+  project_id: shaioz
+  scoped_role: model-invoke-fs-query-online
+  admin_token_env: JFROG_ADMIN_TOKEN
+  # JFrog platform host serving the Access API (NOT the .ml inference host).
+  # If omitted, derived from tenant.base_url by dropping the `ml.` label.
+  base_url: https://a0acj5vwgk9iu.jfrog.io
+  short_expires_s: 60
+  long_expires_s: 18000
+  # Read-only role for the `model-read` negative-control token, which SHOULD be
+  # rejected on /predict when RBAC is enforcing. Adjust to the exact role name
+  # in your project if it differs (verify with `inspect-tokens` before running).
+  read_role: model-read
+
 # Models under test. role is "simple" (no FS) or "feature_store".
 models:
   echo_model:

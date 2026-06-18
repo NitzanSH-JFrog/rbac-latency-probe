@@ -44,12 +44,28 @@ _FIGSIZE_TALL = (11, 7)
 _DPI = 120
 
 
-def _group_records(records: list[dict]) -> dict[tuple[str, str], list[dict]]:
-    """Group records by (model, load_profile)."""
-    g: dict[tuple[str, str], list[dict]] = defaultdict(list)
+def _group_records(records: list[dict]) -> dict[tuple[str, str, str], list[dict]]:
+    """Group records by (model, load_profile, token_variant).
+
+    token_variant defaults to 'direct' so raw.jsonl written before the
+    token-matrix feature still groups cleanly."""
+    g: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for r in records:
-        g[(r["model"], r["load_profile"])].append(r)
+        g[(r["model"], r["load_profile"], r.get("token_variant", "direct"))].append(r)
     return dict(sorted(g.items()))
+
+
+def _glabel(model: str, load: str, tok: str, sep: str = " / ") -> str:
+    """Series/subplot label for a group. Omits the token variant when it's the
+    default 'direct' so legacy single-token plots stay uncluttered."""
+    parts = [model, load] if tok == "direct" else [model, load, tok]
+    return sep.join(parts)
+
+
+def _summary_key(g: dict) -> tuple[str, str, str, str]:
+    """(model, transport, load_profile, token_variant) key for a summary.json
+    group. token_variant defaults to 'direct' for pre-feature summaries."""
+    return (g["model"], g["transport"], g["load_profile"], g.get("token_variant", "direct"))
 
 
 def _is_finite(x: object) -> bool:
@@ -71,7 +87,7 @@ def _meta_subtitle(meta: RunMeta) -> str:
 def _plot_percentile_bars(summaries: list[GroupSummary], meta: RunMeta, path: Path) -> None:
     if not summaries:
         return
-    labels = [f"{s.model}\n{s.load_profile}" for s in summaries]
+    labels = [_glabel(s.model, s.load_profile, s.token_variant, sep="\n") for s in summaries]
     p50 = [s.p50 for s in summaries]
     p90 = [s.p90 for s in summaries]
     p95 = [s.p95 for s in summaries]
@@ -121,7 +137,7 @@ def _plot_rtt_over_time(records: list[dict], meta: RunMeta, path: Path) -> None:
     fig, ax = plt.subplots(figsize=_FIGSIZE_WIDE, dpi=_DPI)
     x_label = "request #"  # default if no group has timestamps
 
-    for (model, load), recs in groups.items():
+    for (model, load, tok), recs in groups.items():
         ok = _ok_records(recs)
         if not ok:
             continue
@@ -133,7 +149,9 @@ def _plot_rtt_over_time(records: list[dict], meta: RunMeta, path: Path) -> None:
         else:
             x_vals = list(range(1, len(ok) + 1))
         y_vals = [r["rtt_ms"] for r in ok]
-        ax.plot(x_vals, y_vals, label=f"{model} / {load}", linewidth=1.0, marker=".", markersize=3)
+        ax.plot(
+            x_vals, y_vals, label=_glabel(model, load, tok), linewidth=1.0, marker=".", markersize=3
+        )
 
     ax.set_xlabel(x_label)
     ax.set_ylabel("RTT (ms)")
@@ -159,7 +177,7 @@ def _plot_histogram(records: list[dict], meta: RunMeta, path: Path) -> None:
     rows = (n + cols - 1) // cols
     fig, axes = plt.subplots(rows, cols, figsize=_FIGSIZE_TALL, dpi=_DPI, squeeze=False)
 
-    for idx, ((model, load), recs) in enumerate(groups.items()):
+    for idx, ((model, load, tok), recs) in enumerate(groups.items()):
         r, c = divmod(idx, cols)
         ax = axes[r][c]
         rtts = [x["rtt_ms"] for x in _ok_records(recs)]
@@ -168,7 +186,7 @@ def _plot_histogram(records: list[dict], meta: RunMeta, path: Path) -> None:
             continue
         ax.hist(rtts, bins=30)
         ax.set_yscale("log")
-        ax.set_title(f"{model} / {load}  (n={len(rtts)})", fontsize=10)
+        ax.set_title(f"{_glabel(model, load, tok)}  (n={len(rtts)})", fontsize=10)
         ax.set_xlabel("RTT (ms)")
         ax.set_ylabel("count (log)")
         ax.grid(alpha=0.3)
@@ -196,11 +214,11 @@ def _plot_error_timeline(records: list[dict], meta: RunMeta, path: Path) -> bool
 
     fig, ax = plt.subplots(figsize=_FIGSIZE_WIDE, dpi=_DPI)
 
-    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for r in errs:
-        groups[(r["model"], r["load_profile"])].append(r)
+        groups[(r["model"], r["load_profile"], r.get("token_variant", "direct"))].append(r)
 
-    for y_idx, ((model, load), recs) in enumerate(sorted(groups.items())):
+    for y_idx, ((model, load, tok), recs) in enumerate(sorted(groups.items())):
         recs = sorted(recs, key=lambda r: r.get("started_at_ms") or 0)
         if has_timestamps:
             xs = [np.datetime64(int(r["started_at_ms"] / 1000.0), "s") for r in recs]
@@ -215,7 +233,7 @@ def _plot_error_timeline(records: list[dict], meta: RunMeta, path: Path) -> bool
             )
 
     ax.set_yticks(range(len(groups)))
-    ax.set_yticklabels([f"{m} / {l}" for (m, l) in sorted(groups.keys())])
+    ax.set_yticklabels([_glabel(m, l, t) for (m, l, t) in sorted(groups.keys())])
     ax.set_title(f"Errors timeline (n={len(errs)}) — {_meta_subtitle(meta)}")
     if has_timestamps:
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
@@ -268,13 +286,13 @@ def render_run_plots(
 def render_comparison_plot(base_tag: str, against_tag: str, plots_dir: Path) -> Path | None:
     base = load_summary(base_tag)
     against = load_summary(against_tag)
-    by_key_base = {(g["model"], g["transport"], g["load_profile"]): g for g in base["groups"]}
-    by_key_against = {(g["model"], g["transport"], g["load_profile"]): g for g in against["groups"]}
+    by_key_base = {_summary_key(g): g for g in base["groups"]}
+    by_key_against = {_summary_key(g): g for g in against["groups"]}
     keys = sorted(set(by_key_base) & set(by_key_against))
     if not keys:
         return None
 
-    labels = [f"{m}\n{l}" for (m, _t, l) in keys]
+    labels = [_glabel(m, l, tok, sep="\n") for (m, _t, l, tok) in keys]
     base_p50 = [by_key_base[k]["p50"] for k in keys]
     base_p95 = [by_key_base[k]["p95"] for k in keys]
     against_p50 = [by_key_against[k]["p50"] for k in keys]
@@ -357,11 +375,16 @@ def render_comparison_lines_plot(
     if not base_records and not against_records:
         return []
 
-    # All (model, load) groups present in either run.
+    # All (model, load, token_variant) groups present in either run. We split
+    # one chart per (model, token_variant) so each stays ≤2 lines (one per load
+    # profile per run) — the only way the overlay is actually readable.
     base_groups = _group_records(base_records)
     against_groups = _group_records(against_records)
-    models = sorted({m for (m, _l) in base_groups} | {m for (m, _l) in against_groups})
-    if not models:
+    pairs = sorted(
+        {(m, tok) for (m, _l, tok) in base_groups}
+        | {(m, tok) for (m, _l, tok) in against_groups}
+    )
+    if not pairs:
         return []
 
     cycle = plt.rcParams["axes.prop_cycle"].by_key()["color"]
@@ -371,11 +394,13 @@ def render_comparison_lines_plot(
     plots_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
 
-    for model in models:
-        # Per-model groups, keyed by load profile only.
-        base_by_load = {load: recs for (m, load), recs in base_groups.items() if m == model}
+    for model, tok in pairs:
+        # Per-(model, variant) groups, keyed by load profile only.
+        base_by_load = {
+            load: recs for (m, load, t), recs in base_groups.items() if m == model and t == tok
+        }
         against_by_load = {
-            load: recs for (m, load), recs in against_groups.items() if m == model
+            load: recs for (m, load, t), recs in against_groups.items() if m == model and t == tok
         }
         loads = sorted(set(base_by_load) | set(against_by_load))
         if not loads:
@@ -399,14 +424,18 @@ def render_comparison_lines_plot(
                         label=f"{against_tag} / {load}",
                     )
 
+        title_id = model if tok == "direct" else f"{model} / {tok}"
         ax.set_xlabel("elapsed (ms)")
         ax.set_ylabel("RTT (ms)")
-        ax.set_title(f"RTT over time — {model}: {against_tag} vs {base_tag}")
+        ax.set_title(f"RTT over time — {title_id}: {against_tag} vs {base_tag}")
         ax.legend(loc="upper left", fontsize=8)
         ax.grid(alpha=0.3)
         fig.tight_layout()
 
-        out = plots_dir / f"comparison_lines_{model}_vs_{base_tag}.png"
+        # Keep the legacy filename for the default variant; suffix the token
+        # variant otherwise so the matrix produces one PNG per (model, variant).
+        suffix = f"_{tok}" if tok != "direct" else ""
+        out = plots_dir / f"comparison_lines_{model}{suffix}_vs_{base_tag}.png"
         fig.savefig(out)
         plt.close(fig)
         written.append(out)

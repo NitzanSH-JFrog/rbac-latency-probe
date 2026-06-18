@@ -27,7 +27,12 @@ class RunMeta:
 
 
 def result_to_record(
-    meta: RunMeta, model: ModelCfg, transport_name: str, load_profile: str, r: CallResult
+    meta: RunMeta,
+    model: ModelCfg,
+    transport_name: str,
+    load_profile: str,
+    r: CallResult,
+    token_variant: str = "direct",
 ) -> dict:
     # rtt_ms can be NaN on errored requests (json.dumps writes it as `NaN`,
     # which is not strictly RFC 8259 but Python json round-trips it fine).
@@ -41,6 +46,7 @@ def result_to_record(
         "role": model.role,
         "transport": transport_name,
         "load_profile": load_profile,
+        "token_variant": token_variant,
         "started_at_ms": r.started_at_ms,
         "rtt_ms": r.rtt_ms,
         "http_status": r.http_status,

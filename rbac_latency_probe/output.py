@@ -19,7 +19,7 @@ def _fmt_ms(v: float | None) -> str:
 
 
 _RUN_ROW = (
-    "{model:<14} {transport:<5} {load:<11} {role:<14} "
+    "{model:<14} {transport:<5} {load:<11} {tok:<12} {role:<14} "
     "{count:>4} {success:>4} {success_pct:>6} "
     "{p50:>9} {p95:>9} {p99:>9} {mean:>9} {max:>9} {err:>4} {compute:>9} {miss:>6}"
 )
@@ -27,6 +27,7 @@ _RUN_HEADER = _RUN_ROW.format(
     model="model",
     transport="trans",
     load="load",
+    tok="tokens",
     role="role",
     count="n",
     success="ok",
@@ -63,6 +64,7 @@ def render_run_table(meta: RunMeta, summaries: list[GroupSummary]) -> None:
             model=s.model[:14],
             transport=s.transport[:5],
             load=s.load_profile[:11],
+            tok=s.token_variant[:12],
             role=s.role[:14],
             count=s.count,
             success=s.success,
@@ -80,7 +82,7 @@ def render_run_table(meta: RunMeta, summaries: list[GroupSummary]) -> None:
 
 
 _CMP_ROW = (
-    "{model:<14} {transport:<5} {load:<11} "
+    "{model:<14} {transport:<5} {load:<11} {tok:<12} "
     "{p50_base:>22} {p50_against:>22} {dp50:>11} "
     "{p95_base:>22} {p95_against:>22} {dp95:>11}"
 )
@@ -113,12 +115,18 @@ def _trunc_tag(tag: str) -> str:
     return tag[: _TAG_WIDTH - 1] + "…"
 
 
+def _cmp_key(g: dict) -> tuple[str, str, str, str]:
+    """Grouping key for a summary group. `token_variant` defaults to 'direct'
+    so summaries written before the token-matrix feature still align."""
+    return (g["model"], g["transport"], g["load_profile"], g.get("token_variant", "direct"))
+
+
 def render_comparison(base_tag: str, against_tag: str) -> None:
     base = load_summary(base_tag)
     against = load_summary(against_tag)
 
-    by_key_base = {(g["model"], g["transport"], g["load_profile"]): g for g in base["groups"]}
-    by_key_against = {(g["model"], g["transport"], g["load_profile"]): g for g in against["groups"]}
+    by_key_base = {_cmp_key(g): g for g in base["groups"]}
+    by_key_against = {_cmp_key(g): g for g in against["groups"]}
 
     base_short = _trunc_tag(base_tag)
     against_short = _trunc_tag(against_tag)
@@ -127,6 +135,7 @@ def render_comparison(base_tag: str, against_tag: str) -> None:
         model="model",
         transport="trans",
         load="load",
+        tok="tokens",
         p50_base=f"p50 {base_short}",
         p50_against=f"p50 {against_short}",
         dp50="Δp50",
@@ -165,7 +174,7 @@ def render_comparison(base_tag: str, against_tag: str) -> None:
         a = by_key_against.get(key)
         if b is None or a is None:
             continue
-        model, transport, load = key
+        model, transport, load, tok = key
         # Use plain delta text in the format string, then wrap with rich markup
         # via console.print (rich strips markup before measuring widths, so the
         # column alignment is preserved).
@@ -175,6 +184,7 @@ def render_comparison(base_tag: str, against_tag: str) -> None:
             model=model[:14],
             transport=transport[:5],
             load=load[:11],
+            tok=tok[:12],
             p50_base=_fmt_ms(b["p50"]),
             p50_against=_fmt_ms(a["p50"]),
             dp50=dp50_plain,

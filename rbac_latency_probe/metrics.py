@@ -17,6 +17,7 @@ class GroupSummary:
     role: str
     transport: str
     load_profile: str
+    token_variant: str  # which bearer-token variant produced these calls (see tokens.py)
     count: int  # attempted requests (= success + errors); kept for backward compat
     success: int  # error-free requests; latency stats below are computed only over these
     errors: int
@@ -39,7 +40,11 @@ def _percentile(values: list[float], p: float) -> float:
 
 
 def summarize(
-    model: ModelCfg, transport_name: str, load_profile: str, results: list[CallResult]
+    model: ModelCfg,
+    transport_name: str,
+    load_profile: str,
+    results: list[CallResult],
+    token_variant: str = "direct",
 ) -> GroupSummary:
     # Failed requests are excluded from latency stats: their rtt_ms is NaN by
     # construction (see transports.py) and they aren't real service latency anyway.
@@ -64,6 +69,7 @@ def summarize(
         role=model.role,
         transport=transport_name,
         load_profile=load_profile,
+        token_variant=token_variant,
         count=attempted,
         success=success,
         errors=errors,

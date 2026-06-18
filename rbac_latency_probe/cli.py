@@ -30,6 +30,15 @@ from .payloads import make_payload_factory, render_payload
 from .persistence import RunMeta, result_to_record, write_run
 from .plotting import render_comparison_lines_plot, render_comparison_plot, render_run_plots
 from .runner import run_concurrent, run_sequential
+from .tokens import (
+    decode_jwt_claims,
+    parse_tokens_arg,
+    precheck_token_requirements,
+    resolve_token,
+    scope_claim,
+    token_fingerprint,
+    validation_variant,
+)
 from .transports import CallResult, RestTransport
 
 
@@ -195,9 +204,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config))
     params = _resolve_run_params(args, cfg)
 
-    token = os.environ.get(cfg.tenant.token_env)
-    if not token:
-        raise SystemExit(f"{cfg.tenant.token_env} env var is required")
+    # Validate token prerequisites up front (env vars + config, no network), but
+    # defer minting to just before each variant runs — so a short-lived token's
+    # expiry clock starts when its benchmark group starts, not at matrix start.
+    variants = parse_tokens_arg(args.tokens)
+    precheck_token_requirements(variants, cfg)
+    console.print(f"[dim]Token variants: {', '.join(variants)}[/dim]")
 
     selected_models = [cfg.models[m] for m in args.models.split(",") if m]
     if not selected_models:
@@ -208,7 +220,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     fs_models = [m for m in selected_models if m.role == "feature_store"]
     fs_user_id: str | None = None
     if fs_models:
-        validation_transport = RestTransport(cfg.tenant, token, params.request_timeout_s)
+        # Validate with a non-scoped token if one is selected, so a scoped-token
+        # permission failure doesn't masquerade as "user_id not online".
+        val_token = resolve_token(
+            validation_variant(variants), cfg, timeout_s=params.request_timeout_s
+        )
+        validation_transport = RestTransport(cfg.tenant, val_token, params.request_timeout_s)
         try:
             fs_user_id = _resolve_fs_user_id(args, validation_transport, fs_models)
         finally:
@@ -225,32 +242,37 @@ def cmd_run(args: argparse.Namespace) -> int:
     all_records: list[dict] = []
     summaries = []
 
-    for model in selected_models:
-        payload_fn = make_payload_factory(model, fs_user_id=fs_user_id)
-        transport = RestTransport(cfg.tenant, token, params.request_timeout_s)
+    for variant in variants:
+        # Just-in-time: mint (or read) this variant's token now, so a short-lived
+        # scoped token gets its full lifetime for this variant's benchmark groups.
+        bearer = resolve_token(variant, cfg, timeout_s=params.request_timeout_s)
+        for model in selected_models:
+            payload_fn = make_payload_factory(model, fs_user_id=fs_user_id)
+            transport = RestTransport(cfg.tenant, bearer, params.request_timeout_s)
 
-        console.print(
-            f"[dim]>>> {model.name}: warmup={params.warmup_requests}, "
-            f"n={params.num_requests}, concurrency={params.concurrency}, "
-            f"loads={','.join(loads)}[/dim]"
-        )
-
-        if params.warmup_requests > 0:
-            run_sequential(transport, model, payload_fn, params.warmup_requests)
-
-        for load in loads:
-            if load == "sequential":
-                results = run_sequential(transport, model, payload_fn, params.num_requests)
-            else:
-                results = run_concurrent(
-                    transport, model, payload_fn, params.num_requests, params.concurrency
-                )
-            summaries.append(summarize(model, transport.name, load, results))
-            all_records.extend(
-                result_to_record(meta, model, transport.name, load, r) for r in results
+            console.print(
+                f"[dim]>>> [{variant}] {model.name}: warmup={params.warmup_requests}, "
+                f"n={params.num_requests}, concurrency={params.concurrency}, "
+                f"loads={','.join(loads)}[/dim]"
             )
 
-        transport.close()
+            if params.warmup_requests > 0:
+                run_sequential(transport, model, payload_fn, params.warmup_requests)
+
+            for load in loads:
+                if load == "sequential":
+                    results = run_sequential(transport, model, payload_fn, params.num_requests)
+                else:
+                    results = run_concurrent(
+                        transport, model, payload_fn, params.num_requests, params.concurrency
+                    )
+                summaries.append(summarize(model, transport.name, load, results, variant))
+                all_records.extend(
+                    result_to_record(meta, model, transport.name, load, r, variant)
+                    for r in results
+                )
+
+            transport.close()
 
     out_dir = write_run(meta, summaries, all_records)
     render_run_table(meta, summaries)
@@ -279,6 +301,39 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_compare(args: argparse.Namespace) -> int:
     render_comparison(args.base, args.against)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# inspect-tokens
+# ---------------------------------------------------------------------------
+
+
+def cmd_inspect_tokens(args: argparse.Namespace) -> int:
+    """Mint/resolve each selected token variant and print its decoded scope +
+    fingerprint, so you can verify the variants are genuinely distinct and
+    scoped (admin != scoped != model-read) without sending any /predict traffic.
+    """
+    cfg = load_config(Path(args.config))
+    variants = parse_tokens_arg(args.tokens)
+    precheck_token_requirements(variants, cfg)
+
+    console.print(f"[bold]Inspecting token variants:[/bold] {', '.join(variants)}\n")
+    for variant in variants:
+        token = resolve_token(variant, cfg, timeout_s=cfg.defaults.request_timeout_s)
+        claims = decode_jwt_claims(token)
+        exp = claims.get("exp") if claims else None
+        ttl = ""
+        if exp:
+            secs = int(exp - time.time())
+            ttl = f"  (expires in ~{secs}s)" if secs > 0 else "  (EXPIRED)"
+        console.print(
+            f"[bold cyan]{variant}[/bold cyan]\n"
+            f"  fingerprint : {token_fingerprint(token)}\n"
+            f"  subject     : {claims.get('sub') if claims else '—'}\n"
+            f"  expiry      : {exp}{ttl}\n"
+            f"  scope       : {scope_claim(claims)}\n"
+        )
     return 0
 
 
@@ -332,6 +387,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Load profile (default: concurrent).",
     )
     r.add_argument(
+        "--tokens",
+        default="direct",
+        help=(
+            "Comma-separated bearer-token variants to sweep (each becomes a row "
+            "dimension): direct (JFROG_TOKEN, default), admin (JFROG_ADMIN_TOKEN "
+            "as-is), scoped-short / scoped-long (minted from the admin token, "
+            "60s / 18000s expiry). Alias 'matrix' = admin,scoped-short,scoped-long."
+        ),
+    )
+    r.add_argument(
         "--compare-to",
         default=None,
         help="If set, print a delta vs this prior tag at the end.",
@@ -342,6 +407,18 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--base", required=True, help="Baseline tag (e.g. rbac-off-...).")
     c.add_argument("--against", required=True, help="Tag to compare to baseline (e.g. rbac-on-...).")
     c.set_defaults(func=cmd_compare)
+
+    it = sub.add_parser(
+        "inspect-tokens",
+        help="Mint/resolve token variants and print their decoded scope + fingerprint "
+        "(no /predict traffic) to verify they are distinct and correctly scoped.",
+    )
+    it.add_argument(
+        "--tokens",
+        default="matrix,model-read",
+        help="Comma-separated variants to inspect (default: matrix,model-read).",
+    )
+    it.set_defaults(func=cmd_inspect_tokens)
 
     return p
 

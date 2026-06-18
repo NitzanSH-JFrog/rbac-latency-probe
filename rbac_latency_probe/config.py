@@ -24,6 +24,32 @@ class Defaults:
 
 
 @dataclass
+class AccessCfg:
+    """JFrog Access config for minting scoped-down tokens (see tokens.py).
+
+    Only required when a scoped token variant is selected via --tokens; for the
+    default `direct` variant this block can be omitted from config.yaml.
+
+    `base_url` is the JFrog *platform* host that serves the Access API
+    (`/access/api/v1/tokens`) — NOT the `.ml.jfrog.io` inference host in
+    `tenant.base_url`. If left unset it is derived from `tenant.base_url` by
+    dropping the `ml.` subdomain label (e.g. https://x.ml.jfrog.io ->
+    https://x.jfrog.io).
+    """
+
+    project_id: str
+    scoped_role: str
+    base_url: str | None = None
+    admin_token_env: str = "JFROG_ADMIN_TOKEN"
+    short_expires_s: int = 60
+    long_expires_s: int = 18_000
+    # Optional read-only role for the `model-read` negative-control variant: a
+    # token that should be REJECTED on /predict when RBAC is enforcing. Only
+    # required when the `model-read` token variant is selected.
+    read_role: str | None = None
+
+
+@dataclass
 class ModelCfg:
     """A single deployed model under test.
 
@@ -58,6 +84,7 @@ class Config:
     defaults: Defaults
     tenant: TenantCfg
     models: dict[str, ModelCfg]
+    access: AccessCfg | None = None
 
 
 def load_config(path: Path) -> Config:
@@ -66,7 +93,8 @@ def load_config(path: Path) -> Config:
 
     defaults = Defaults(**(raw.get("defaults") or {}))
     tenant = TenantCfg(**raw["tenant"])
+    access = AccessCfg(**raw["access"]) if raw.get("access") else None
     models: dict[str, ModelCfg] = {}
     for name, body in (raw.get("models") or {}).items():
         models[name] = ModelCfg(name=name, **body)
-    return Config(defaults=defaults, tenant=tenant, models=models)
+    return Config(defaults=defaults, tenant=tenant, models=models, access=access)

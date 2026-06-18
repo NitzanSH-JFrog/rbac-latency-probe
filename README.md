@@ -60,6 +60,11 @@ pip install -r requirements.txt   # one-time
 
 # Get a token via the JFrog UI (Test model -> Generate token):
 export JFROG_TOKEN="<paste here>"
+
+# Optional: to sweep the token-variant matrix (see `run --tokens`), set an
+# admin token once. The code mints scoped-down tokens from it — you do not
+# generate per-scope tokens by hand.
+export JFROG_ADMIN_TOKEN="<admin token>"
 ```
 
 All commands below assume your shell is at the repo root (`~/rbac_latency_probe`)
@@ -185,6 +190,7 @@ python -m rbac_latency_probe run
     [--warmup N]                             # default 10
     [--concurrency N]                        # default 10
     [--load concurrent|sequential|both]      # default 'concurrent'
+    [--tokens <a,b,...>]                     # bearer-token variants to sweep (default 'direct')
     [--compare-to <prior-tag>]               # render delta table + comparison plot at end
 ```
 
@@ -200,8 +206,62 @@ python -m rbac_latency_probe run
   baseline (no contention) but not representative of production.
 - **`--load both`** runs both back-to-back, producing two rows in the table
   per model.
+- **`--tokens <a,b,...>`** sweeps one or more bearer-token variants in a single
+  run. Each variant is an extra grouping dimension alongside `(model, load)`, so
+  the table, comparison and plots all split by it. See **Token variants** below.
 - **`--compare-to <prior-tag>`** prints a delta table at the end of the run
   AND drops a `comparison_vs_<prior-tag>.png` into the run's plots directory.
+
+#### Token variants (`--tokens`)
+
+The probe can exercise the same model under several bearer tokens in one run, to
+measure whether token **scope** or **lifetime** changes RBAC latency. You set one
+admin token (`JFROG_ADMIN_TOKEN`) and the code mints scoped-down tokens from it
+via the JFrog Access API (`POST /access/api/v1/tokens`) — no manual per-scope
+token generation.
+
+| variant        | token source                                        | minted? | expiry  |
+|----------------|-----------------------------------------------------|---------|---------|
+| `direct`       | `JFROG_TOKEN` (the existing default)                | no      | n/a     |
+| `admin`        | `JFROG_ADMIN_TOKEN`, used as-is                     | no      | n/a     |
+| `scoped-short` | minted from `JFROG_ADMIN_TOKEN`, scoped role        | yes     | 60 s    |
+| `scoped-long`  | minted from `JFROG_ADMIN_TOKEN`, scoped role        | yes     | 18000 s |
+| `model-read`   | minted from `JFROG_ADMIN_TOKEN`, **read-only role** | yes     | 18000 s |
+
+`model-read` is a **negative control**: a token scoped to a read-only role
+(`access.read_role`) that has no invoke permission. When RBAC is enforcing, every
+`/predict` with it should **fail** (`ok% = 0`). If those requests instead succeed,
+either RBAC isn't enforcing token scope or the tokens aren't really scoped — so it
+doubles as proof that the `scoped-*` variants are genuinely restricted. Add it on
+top of the matrix: `--tokens matrix,model-read`.
+
+The scope is `applied-permissions/roles:<project_id>:"<scoped_role>"`, both set in
+the `access:` block of `config.yaml`. The alias `--tokens matrix` expands to
+`admin,scoped-short,scoped-long`. Default is `--tokens direct` (identical to the
+pre-feature behaviour — no admin token needed).
+
+```bash
+# Sweep the full matrix in one command:
+python -m rbac_latency_probe run \
+  --models echo_model,fs_probe \
+  --rbac on --cloud azure --cluster jml-saas-aks-westeurope \
+  --tag rbac-on-matrix --tokens matrix
+```
+
+Token prerequisites (env vars + the `access:` block) are checked **up front** so a
+matrix that is doomed to fail on a later variant aborts immediately. The scoped
+tokens themselves are minted **just-in-time**, right before each variant's
+benchmark group runs — so a short-lived token gets its full lifetime for its own
+measurement instead of having the clock eaten by earlier variants.
+
+**`scoped-short` (60 s) can still expire mid-run if a single variant's workload
+exceeds its lifetime** (e.g. very large `--num-requests`, or many models in one
+run). Requests after expiry fail and are recorded as errors (counted in the `err`
+column, plotted in `error_timeline.png`); latency percentiles are computed over
+the OK requests only. Note the JFrog ML gateway returns **HTTP 404** (not 401) for
+an expired/invalid token on a model route. If you see a tail of 404s on
+`scoped-short` but not `scoped-long`, shrink `--num-requests` (or raise
+`access.short_expires_s`) so the variant's group finishes inside the token's life.
 
 ### `compare` — re-render a delta from prior runs
 
@@ -214,6 +274,21 @@ python -m rbac_latency_probe compare
 Reads `results/<tag>/summary.json` from each and prints the same table that
 `run --compare-to ...` prints. Useful for re-comparing previous runs without
 re-benchmarking.
+
+### `inspect-tokens` — verify token variants are distinct & correctly scoped
+
+```
+python -m rbac_latency_probe inspect-tokens
+    [--tokens <a,b,...>]   # default: matrix,model-read
+```
+
+Mints/resolves each selected variant and prints its **decoded scope claim**,
+**subject**, **expiry**, and a **fingerprint** — without sending any `/predict`
+traffic and without printing the token itself. Use it to confirm, before a run,
+that `admin`, `scoped-short/long`, and `model-read` are genuinely different tokens
+carrying different scopes (e.g. that the scoped tokens really are restricted to
+`model-invoke-fs-query-online` and not silently the admin token). Token claims are
+safe to display: the payload is non-secret and forging requires the server key.
 
 The output is laid out so you don't need to remember which tag is `base` and
 which is `against`:
@@ -234,15 +309,17 @@ Per run, written under `results/<tag>/`:
   metadata). **Failed requests have `rtt_ms = NaN`** — their wall-clock
   duration is not real service latency, so it's recorded as not-a-number
   rather than letting it pollute aggregates.
-- `summary.json` — aggregations per `(model, transport, load_profile)`.
+- `summary.json` — aggregations per `(model, transport, load_profile, token_variant)`.
 - `plots/` — PNG charts (see below).
 
 The console renders a table grouped by run:
 
 ```
-n   ok  ok%   p50  p95  p99  mean  max  err  compute  miss%
+model  trans  load  tokens  role  n   ok  ok%   p50  p95  p99  mean  max  err  compute  miss%
 ```
 
+- `tokens` — the bearer-token variant for this row (see `run --tokens`); `direct`
+  unless a matrix was swept
 - `n` — attempted requests
 - `ok` / `ok%` — successful requests + success rate
 - latency stats (`p50`...`max`) are computed **over `ok` requests only**
@@ -322,6 +399,20 @@ tenant:
   id: <tenant-id>
   base_url: https://<tenant>.ml.jfrog.io
   token_env: JFROG_TOKEN
+
+# Optional. Only needed when `run --tokens` selects a scoped variant. The admin
+# token (from admin_token_env) is exchanged for a token scoped to
+# applied-permissions/roles:<project_id>:"<scoped_role>".
+access:
+  project_id: <project-id>
+  scoped_role: <role-name>
+  admin_token_env: JFROG_ADMIN_TOKEN
+  # JFrog *platform* host serving the Access API — NOT the .ml inference host
+  # in tenant.base_url. Optional: if omitted, derived from tenant.base_url by
+  # dropping the `ml.` label (https://x.ml.jfrog.io -> https://x.jfrog.io).
+  base_url: https://<tenant>.jfrog.io
+  short_expires_s: 60
+  long_expires_s: 18000
 
 models:
   my_simple_model:
